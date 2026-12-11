@@ -1,0 +1,12 @@
+services:
+  policy-db:
+    build: .
+    image: policy-db:latest
+    ports:
+      - "8080:8080"
+    volumes:
+      - policy-data:/data
+    restart: unless-stopped
+
+volumes:
+  policy-data:

@@ -1,0 +1,92 @@
+{
+  "samples": [
+    {
+      "description": "search tree cycle: node 0 -> node 1 -> node 0",
+      "expect": "error",
+      "filename": "bad-cycle.mmdb",
+      "name": "bad-cycle",
+      "reason_substring": "cycle",
+      "size": 246
+    },
+    {
+      "description": "IPv4 search tree chained deeper than 32 levels",
+      "expect": "error",
+      "filename": "bad-depth.mmdb",
+      "name": "bad-depth",
+      "reason_substring": "maximum depth",
+      "size": 438
+    },
+    {
+      "description": "metadata tail marker 0xABCDEF 'MaxMind.com' corrupted",
+      "expect": "error",
+      "filename": "bad-magic.mmdb",
+      "name": "bad-magic",
+      "reason_substring": "marker",
+      "size": 775
+    },
+    {
+      "description": "data pointer points at another pointer (multi-hop)",
+      "expect": "error",
+      "filename": "bad-multihop-pointer.mmdb",
+      "name": "bad-multihop-pointer",
+      "reason_substring": "multi-hop",
+      "size": 245
+    },
+    {
+      "description": "data pointer past the end of the data section",
+      "expect": "error",
+      "filename": "bad-pointer-range.mmdb",
+      "name": "bad-pointer-range",
+      "reason_substring": "beyond the data section",
+      "size": 242
+    },
+    {
+      "description": "non-zero byte in the 16-byte zero separator",
+      "expect": "error",
+      "filename": "bad-separator.mmdb",
+      "name": "bad-separator",
+      "reason_substring": "separator",
+      "size": 775
+    },
+    {
+      "description": "file tail cut inside the metadata map",
+      "expect": "error",
+      "filename": "bad-truncated-tail.mmdb",
+      "name": "bad-truncated-tail",
+      "reason_substring": "truncat",
+      "size": 768
+    },
+    {
+      "description": "legal IPv4 database with 24-bit records",
+      "expect": "ok",
+      "filename": "valid-v4-24bit.mmdb",
+      "name": "valid-v4-24bit",
+      "reason_substring": null,
+      "size": 717
+    },
+    {
+      "description": "legal IPv4 database: 28-bit records, repeated strings and maps reused via single-hop pointers",
+      "expect": "ok",
+      "filename": "valid-v4-28bit.mmdb",
+      "name": "valid-v4-28bit",
+      "reason_substring": null,
+      "size": 775
+    },
+    {
+      "description": "legal IPv4 database with 32-bit records",
+      "expect": "ok",
+      "filename": "valid-v4-32bit.mmdb",
+      "name": "valid-v4-32bit",
+      "reason_substring": null,
+      "size": 833
+    },
+    {
+      "description": "legal IPv6 database: 28-bit records, pointer reuse, one IPv4-mapped network (::ffff:10.0.0.0/104)",
+      "expect": "ok",
+      "filename": "valid-v6-28bit.mmdb",
+      "name": "valid-v6-28bit",
+      "reason_substring": null,
+      "size": 1387
+    }
+  ]
+}
