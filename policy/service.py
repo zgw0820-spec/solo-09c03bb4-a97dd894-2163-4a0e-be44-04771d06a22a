@@ -3,17 +3,35 @@
 Routes
 ------
 GET  /healthz                          liveness probe
-GET  /v1/versions                      list versions
-POST /v1/revisions                     derive a new version from a CIDR batch
+GET  /v1/versions                      list versions (>= compaction floor)
+POST /v1/revisions                     legacy single-family CIDR batch
+POST /v1/transactions                  dual-stack atomic batch (idempotent)
 POST /v1/import?description=...        import + validate an external .mmdb
 GET  /v1/versions/{id}                 version metadata
 GET  /v1/versions/{id}/lookup?ip=...   per-version IP lookup
 GET  /v1/versions/{id}/entries         list networks of a version
 GET  /v1/versions/{id}/export          stream the version as .mmdb
+POST /v1/versions/{id}/lock            pin a version as a readable snapshot
+POST /v1/snapshots/{token}/unlock      release a snapshot
+GET  /v1/snapshots                     list live snapshots
+POST /v1/compact                       advance the compaction floor
+POST /v1/recover                       re-run crash recovery / cleanup
+GET  /v1/status                        floor, latest, snapshots, recovery
 GET  /v1/lookup?ip=...                 lookup in the latest version
 GET  /v1/samples                       list shipped sample databases
 GET  /v1/samples/{name}                download one sample .mmdb
+
+Transactions accept ``Idempotency-Key`` as a header or
+``idempotency_key`` in the body; retrying the same key with the same
+parameters returns the original version (HTTP 200 instead of 201), a
+different parameter set gets ``409 idempotency_conflict``.  A transaction
+whose ``base_version`` is below the latest version either merges atomically
+onto the latest version or is rejected with ``409 conflict`` and the list
+of changed target CIDRs.  Read/export/lock/new-transaction calls naming a
+version below the floor are rejected with ``409 below_floor`` unless they
+present a snapshot token (``?snapshot=...``).
 """
+
 
 from __future__ import annotations
 
@@ -27,6 +45,7 @@ from urllib.parse import urlparse, parse_qs
 from mmdb.errors import MMDBError
 from mmdb.writer import export_mmdb
 
+from .errors import StoreError
 from .records import RecordError
 from .samples import build_samples, manifest
 from .store import BatchError
@@ -35,7 +54,13 @@ from .trie import combined_view
 MAX_IMPORT_BYTES = 512 * 1024 * 1024
 MAX_JSON_BYTES = 64 * 1024 * 1024
 
-_VERSION_RE = re.compile(r"^/v1/versions/(\d+)(?:/(lookup|export|entries))?$")
+_VERSION_RE = re.compile(
+    r"^/v1/versions/(\d+)(?:/(lookup|export|entries|lock))?$")
+_SNAPSHOT_RE = re.compile(r"^/v1/snapshots/([A-Za-z0-9_-]+)/unlock$")
+
+
+def _token(query) -> str:
+    return query.get("snapshot", [None])[0]
 
 
 class PolicyHandler(BaseHTTPRequestHandler):
@@ -97,6 +122,8 @@ class PolicyHandler(BaseHTTPRequestHandler):
         except MMDBError as exc:
             self._error(422, "invalid_mmdb", str(exc),
                         offset=exc.offset, reason=exc.reason)
+        except StoreError as exc:
+            self._error(exc.status, exc.code, exc.message, **exc.extra)
         except BatchError as exc:
             self._error(422, "batch_rejected", str(exc))
         except RecordError as exc:
@@ -136,11 +163,30 @@ class PolicyHandler(BaseHTTPRequestHandler):
         if method == "POST" and path == "/v1/revisions":
             self._handle_revision()
             return
+        if method == "POST" and path == "/v1/transactions":
+            self._handle_transaction()
+            return
         if method == "POST" and path == "/v1/import":
             self._handle_import(query)
             return
         if method == "GET" and path == "/v1/lookup":
             self._handle_lookup(self.store.latest_id(), query)
+            return
+        if method == "POST" and path == "/v1/compact":
+            self._handle_compact()
+            return
+        if method == "POST" and path == "/v1/recover":
+            self._send_json(200, {"recovery": self.store.recover()})
+            return
+        if method == "GET" and path == "/v1/status":
+            self._send_json(200, self.store.status())
+            return
+        if method == "GET" and path == "/v1/snapshots":
+            self._send_json(200, {"snapshots": self.store.list_snapshots()})
+            return
+        match = _SNAPSHOT_RE.match(path)
+        if match and method == "POST":
+            self._send_json(200, self.store.unlock(match.group(1)))
             return
         if method == "GET" and path == "/v1/samples":
             self._send_json(200, {"samples": manifest()})
@@ -149,17 +195,22 @@ class PolicyHandler(BaseHTTPRequestHandler):
             self._handle_sample(path.rsplit("/", 1)[-1])
             return
         match = _VERSION_RE.match(path)
-        if match and method == "GET":
+        if match:
             vid = int(match.group(1))
             action = match.group(2)
-            if action is None:
-                self._send_json(200, {"version": self.store.get(vid).meta()})
-            elif action == "lookup":
+            if method == "GET" and action is None:
+                self._send_json(200, {"version": self.store.get(
+                    vid, token=_token(query)).meta()})
+            elif method == "GET" and action == "lookup":
                 self._handle_lookup(vid, query)
-            elif action == "export":
-                self._handle_export(vid)
-            elif action == "entries":
+            elif method == "GET" and action == "export":
+                self._handle_export(vid, query)
+            elif method == "GET" and action == "entries":
                 self._handle_entries(vid, query)
+            elif method == "POST" and action == "lock":
+                self._send_json(201, self.store.lock_version(vid))
+            else:
+                self._error(404, "not_found", f"no route for {method} {path}")
             return
         self._error(404, "not_found", f"no route for {method} {path}")
 
@@ -169,13 +220,8 @@ class PolicyHandler(BaseHTTPRequestHandler):
         raw = self._read_body(MAX_JSON_BYTES)
         if raw is None:
             return
-        try:
-            body = json.loads(raw) if raw else {}
-        except json.JSONDecodeError as exc:
-            self._error(400, "bad_request", f"invalid JSON body: {exc}")
-            return
-        if not isinstance(body, dict):
-            self._error(400, "bad_request", "revision body must be a JSON object")
+        body = self._json_object(raw)
+        if body is None:
             return
         base = body.get("base_version")
         if base is not None and not isinstance(base, int):
@@ -189,15 +235,62 @@ class PolicyHandler(BaseHTTPRequestHandler):
                                     base=base, description=description)
         self._send_json(201, {"version": version.meta()})
 
+    def _json_object(self, raw):
+        try:
+            body = json.loads(raw) if raw else {}
+        except json.JSONDecodeError as exc:
+            self._error(400, "bad_request", f"invalid JSON body: {exc}")
+            return None
+        if not isinstance(body, dict):
+            self._error(400, "bad_request", "request body must be a JSON object")
+            return None
+        return body
+
+    def _handle_transaction(self) -> None:
+        raw = self._read_body(MAX_JSON_BYTES)
+        if raw is None:
+            return
+        body = self._json_object(raw)
+        if body is None:
+            return
+        base = body.get("base_version")
+        if base is not None and (isinstance(base, bool) or not isinstance(base, int)):
+            self._error(400, "bad_request", "'base_version' must be an integer")
+            return
+        description = body.get("description", "")
+        if not isinstance(description, str):
+            self._error(400, "bad_request", "'description' must be a string")
+            return
+        family = body.get("family")
+        if family is not None and not isinstance(family, str):
+            self._error(400, "bad_request", "'family' must be a string")
+            return
+        key = self.headers.get("Idempotency-Key") or body.get("idempotency_key")
+        if key is not None:
+            if not isinstance(key, str) or not key or len(key) > 255:
+                self._error(400, "bad_request",
+                            "'idempotency_key' must be a non-empty string "
+                            "(<= 255 characters)")
+                return
+        result = self.store.transaction(
+            family, body.get("ops"), base=base, description=description,
+            idempotency_key=key)
+        payload = dict(result.payload)
+        payload["replayed"] = not result.created
+        self._send_json(201 if result.created else 200, payload)
+
     def _handle_import(self, query) -> None:
         description = query.get("description", [""])[0]
+        key = self.headers.get("Idempotency-Key") or query.get(
+            "idempotency_key", [None])[0]
         raw = self._read_body(MAX_IMPORT_BYTES)
         if raw is None:
             return
         if not raw:
             self._error(400, "bad_request", "empty body: expected a .mmdb file")
             return
-        version, summary = self.store.import_mmdb(raw, description=description)
+        version, summary = self.store.import_mmdb(
+            raw, description=description, idempotency_key=key)
         self._send_json(201, {"version": version.meta(), "import": summary})
 
     def _handle_lookup(self, vid: int, query) -> None:
@@ -205,7 +298,8 @@ class PolicyHandler(BaseHTTPRequestHandler):
         if ip is None:
             self._error(400, "bad_request", "missing 'ip' query parameter")
             return
-        self._send_json(200, self.store.lookup(vid, ip))
+        self._send_json(200, self.store.lookup(
+            vid, ip, token=_token(query)))
 
     def _handle_entries(self, vid: int, query) -> None:
         family = query.get("family", [None])[0]
@@ -218,32 +312,60 @@ class PolicyHandler(BaseHTTPRequestHandler):
         except ValueError:
             self._error(400, "bad_request", "'offset' and 'limit' must be integers")
             return
-        self._send_json(200, self.store.entries(vid, family, offset, limit))
+        self._send_json(200, self.store.entries(
+            vid, family, offset, limit, token=_token(query)))
 
-    def _handle_export(self, vid: int) -> None:
-        version = self.store.get(vid)  # immutable snapshot; no lock held below
-        root, depth, ip_version = combined_view(version.ipv4, version.ipv6)
-        self.send_response(200)
-        self.send_header("Content-Type", "application/octet-stream")
-        self.send_header("Content-Disposition",
-                         f'attachment; filename="policy-v{vid}.mmdb"')
-        self.send_header("X-Policy-Version", str(vid))
-        self.send_header("Connection", "close")
-        self.end_headers()
-        # Streamed: a slow downloader only occupies this one thread and never
-        # blocks lookups or revisions against any version.
+    def _handle_compact(self) -> None:
+        raw = self._read_body(MAX_JSON_BYTES)
+        if raw is None:
+            return
+        body = self._json_object(raw)
+        if body is None:
+            return
+        keep = body.get("keep")
+        floor_version = body.get("floor_version")
+        if keep is not None and (isinstance(keep, bool) or not isinstance(keep, int)):
+            self._error(400, "bad_request", "'keep' must be an integer")
+            return
+        if (floor_version is not None
+                and (isinstance(floor_version, bool)
+                     or not isinstance(floor_version, int))):
+            self._error(400, "bad_request", "'floor_version' must be an integer")
+            return
+        self._send_json(200, self.store.compact(keep=keep,
+                                               floor_version=floor_version))
+
+    def _handle_export(self, vid: int, query) -> None:
+        token = _token(query)
+        # Pin the version for the whole stream: the snapshot lease keeps it
+        # readable even if compaction advances and releases it mid-export.
+        version, lease = self.store.begin_export(vid, token=token)
         try:
-            for chunk in export_mmdb(
-                    root,
-                    max_depth=depth,
-                    ip_version=ip_version,
-                    database_type=version.extra.get("database_type", "PolicyLibrary"),
-                    description=version.description or f"policy-db v{vid}",
-                    build_epoch=int(version.created_at)):
-                self.wfile.write(chunk)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-        self.close_connection = True
+            root, depth, ip_version = combined_view(version.ipv4, version.ipv6)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Disposition",
+                             f'attachment; filename="policy-v{vid}.mmdb"')
+            self.send_header("X-Policy-Version", str(vid))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            # Streamed: a slow downloader only occupies this one thread and
+            # never blocks lookups or revisions against any version.
+            try:
+                for chunk in export_mmdb(
+                        root,
+                        max_depth=depth,
+                        ip_version=ip_version,
+                        database_type=version.extra.get("database_type",
+                                                        "PolicyLibrary"),
+                        description=version.description or f"policy-db v{vid}",
+                        build_epoch=int(version.created_at)):
+                    self.wfile.write(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            self.close_connection = True
+        finally:
+            self.store.end_export(lease)
 
     def _handle_sample(self, name: str) -> None:
         if name.endswith(".mmdb"):

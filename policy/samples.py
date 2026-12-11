@@ -9,6 +9,7 @@ the importer must reject with a byte offset and reason.
 from __future__ import annotations
 
 import ipaddress
+import json
 
 from mmdb.encoder import MARKER, SEPARATOR_LEN, encode_pointer, encode_simple, pack_header
 from mmdb.writer import export_mmdb, pack_node
@@ -138,6 +139,52 @@ def _build() -> dict:
     bad_pointer_range = _assemble(pack_node(1 + 100, 1, 24), one_string,
                                   _meta(1, 24, 4))
 
+    # -- recovery-oriented samples -------------------------------------------
+    # A journal tail whose last transaction record was half-written (power
+    # cut mid-append): no trailing newline, JSON never closed.
+    journal_ok_prefix = (
+        b'{"base":1,"created_at":1700000000.0,"description":"ok",'
+        b'"family":"ipv4","idempotency_key":null,"kind":"txn",'
+        b'"ops":[{"family":"ipv4","op":"replace","cidr":"10.0.0.0/8",'
+        b'"record":{"plan":"gold"}}],"params_hash":null,"requested_base":1,'
+        b'"vid":3}\n'
+    )
+    journal_tail_truncated = journal_ok_prefix + (
+        b'{"created_at":1700000001.0,"description":"cut","family":"ipv4",'
+        b'"idempotency_key":"k2","kind":"txn","ops":[{"fam'
+    )
+    journal_truncated_at = len(journal_ok_prefix)
+
+    # An import payload was fully written (v2.mmdb) but the process died
+    # before the journal recorded the commit: it is an unreferenced orphan.
+    import_uncommitted = _assemble(
+        pack_node(1, 2, 24),
+        b"\x00"
+        + pack_header(8, 1)
+        + pack_header(3, 4) + b"plan"
+        + pack_header(3, 4) + b"gold",
+        _meta(node_count=1, record_size=24, ip_version=4),
+    )
+
+    # Compaction leftovers: a half-written checkpoint temp file plus a
+    # journal rewrite that was prepared but never renamed into place.
+    compaction_checkpoint_tmp = (
+        b'{"created_at":1700000002.0,"floor":1,"kind":"checkpoint","latest":2}\n'
+        b'{"created_at":1700000002.0,"description":"v1","extra":{"family":'
+        b'"ipv4","ops_applied":1},"ipv4":[[167772160,8,{"plan":"gold"}]],'
+    )
+    compaction_journal_leftover = (
+        b'{"created_at":1700000002.0,"description":"v1","extra":{"family":'
+        b'"ipv4","ops_applied":1},"family":"ipv4","idempotency_key":null,'
+        b'"kind":"txn","ops":[{"family":"ipv4","op":"replace",'
+        b'"cidr":"10.0.0.0/8","record":{"plan":"gold"}}],'
+        b'"params_hash":null,"requested_base":0,"vid":1}'
+    )
+    compaction_leftover_bundle = json.dumps({
+        "checkpoint_tmp": compaction_checkpoint_tmp.decode("utf-8", "replace"),
+        "journal_new": compaction_journal_leftover.decode("utf-8", "replace"),
+    }, sort_keys=True).encode("utf-8")
+
     return {
         "valid-v4-28bit": {
             "description": "legal IPv4 database: 28-bit records, repeated "
@@ -207,6 +254,40 @@ def _build() -> dict:
             "reason": "beyond the data section",
             "data": bad_pointer_range,
         },
+        "recovery-journal-tail-halfwrite": {
+            "description": "journal tail cut mid-record by a power loss: the "
+                           "last transaction is incomplete (no newline, "
+                           "unterminated JSON)",
+            "expect": "recovery",
+            "reason": "truncated journal tail",
+            "artifact": "journal.jsonl",
+            "filename": "recovery/journal.jsonl",
+            "truncate_offset": journal_truncated_at,
+            "data": journal_tail_truncated,
+        },
+        "recovery-uncommitted-import": {
+            "description": "import payload written to imports/v2.mmdb but the "
+                           "journal never recorded the commit (orphan package)",
+            "expect": "recovery",
+            "reason": "unreferenced import package",
+            "artifact": "imports/v2.mmdb",
+            "filename": "recovery/v2.mmdb.orphan",
+            "data": import_uncommitted,
+        },
+        "recovery-compaction-leftover": {
+            "description": "compaction checkpoint.jsonl.tmp and journal.jsonl.new "
+                           "left behind by a crash before the atomic rename",
+            "expect": "recovery",
+            "reason": "compaction leftovers",
+            "artifact": "checkpoint.jsonl.tmp + journal.jsonl.new",
+            "filename": "recovery/checkpoint.jsonl.tmp",
+            "files": {
+                "recovery/checkpoint.jsonl.tmp": compaction_checkpoint_tmp,
+                "recovery/journal.jsonl.new": compaction_journal_leftover,
+            },
+            # served payload is the JSON bundle describing both files
+            "data": compaction_leftover_bundle,
+        },
     }
 
 
@@ -223,14 +304,18 @@ def build_samples() -> dict:
 
 def manifest() -> list:
     """Sample metadata without the binary payloads."""
-    return [
-        {
+    out = []
+    for name, info in sorted(build_samples().items()):
+        item = {
             "name": name,
-            "filename": f"{name}.mmdb",
+            "filename": info.get("filename", f"{name}.mmdb"),
             "description": info["description"],
             "expect": info["expect"],
             "reason_substring": info["reason"],
             "size": len(info["data"]),
         }
-        for name, info in sorted(build_samples().items())
-    ]
+        for key in ("artifact", "truncate_offset"):
+            if key in info:
+                item[key] = info[key]
+        out.append(item)
+    return out

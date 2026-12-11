@@ -193,7 +193,10 @@ class APITestCase(unittest.TestCase):
             status, headers, blob = self.req("GET", f"/v1/samples/{sample['name']}")
             self.assertEqual(status, 200)
             self.assertEqual(len(blob), sample["size"])
-            # and every sample behaves as advertised when imported
+            # every mmdb sample behaves as advertised when imported; the
+            # recovery fixtures are raw journal/import/compaction artifacts
+            if sample["expect"] == "recovery":
+                continue
             status, body = self.req_json("POST", "/v1/import", body=blob)
             if sample["expect"] == "ok":
                 self.assertEqual(status, 201, sample["name"])

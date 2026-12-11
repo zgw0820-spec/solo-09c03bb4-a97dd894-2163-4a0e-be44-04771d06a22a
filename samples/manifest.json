@@ -57,6 +57,34 @@
       "size": 768
     },
     {
+      "artifact": "checkpoint.jsonl.tmp + journal.jsonl.new",
+      "description": "compaction checkpoint.jsonl.tmp and journal.jsonl.new left behind by a crash before the atomic rename",
+      "expect": "recovery",
+      "filename": "recovery/checkpoint.jsonl.tmp",
+      "name": "recovery-compaction-leftover",
+      "reason_substring": "compaction leftovers",
+      "size": 590
+    },
+    {
+      "artifact": "journal.jsonl",
+      "description": "journal tail cut mid-record by a power loss: the last transaction is incomplete (no newline, unterminated JSON)",
+      "expect": "recovery",
+      "filename": "recovery/journal.jsonl",
+      "name": "recovery-journal-tail-halfwrite",
+      "reason_substring": "truncated journal tail",
+      "size": 351,
+      "truncate_offset": 240
+    },
+    {
+      "artifact": "imports/v2.mmdb",
+      "description": "import payload written to imports/v2.mmdb but the journal never recorded the commit (orphan package)",
+      "expect": "recovery",
+      "filename": "recovery/v2.mmdb.orphan",
+      "name": "recovery-uncommitted-import",
+      "reason_substring": "unreferenced import package",
+      "size": 253
+    },
+    {
       "description": "legal IPv4 database with 24-bit records",
       "expect": "ok",
       "filename": "valid-v4-24bit.mmdb",

@@ -1,0 +1,1 @@
+{"created_at":1700000002.0,"description":"v1","extra":{"family":"ipv4","ops_applied":1},"family":"ipv4","idempotency_key":null,"kind":"txn","ops":[{"family":"ipv4","op":"replace","cidr":"10.0.0.0/8","record":{"plan":"gold"}}],"params_hash":null,"requested_base":0,"vid":1}
